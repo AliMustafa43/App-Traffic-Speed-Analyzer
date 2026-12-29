@@ -70,29 +70,6 @@ def poisson_check(window_counts) -> dict:
             "vmr_ratio": ratio, "is_binned": is_binned, "labels": labels, "observed": observed, "expected": expected}
 
 
-def clt_simulation(delays_ms, sample_size_n: int = 30, num_trials: int = 1000, seed: int = RANDOM_SEED) -> dict:
-    """
-    MA301 Topic: Sampling Distribution & Central Limit Theorem (CLT).
-    Formula: x_bar_r = (1/n)∑y_{r,i}, Empirical SE = std(x_bar_r, ddof=1), Theoretical SE = s / sqrt(n).
-    Inputs/Outputs: 1D delays (ms), sample size n, M=1000 trials -> sample_means, empirical_se, theoretical_se.
-    Guard: Guards N == 0 and ensures n >= 1 and num_trials >= 2.
-    """
-    y = np.asarray(delays_ms, dtype=float)
-    y = y[np.isfinite(y)]
-    n_obs, n, m_trials = int(y.size), max(int(sample_size_n), 1), max(int(num_trials), 2)
-    if n_obs == 0:
-        return {"n": n, "sample_means": np.array([]), "mean_of_means": 0.0, "empirical_se": 0.0, "theoretical_se": 0.0}
-
-    y_bar = float(np.sum(y) / n_obs)
-    s = float(np.sqrt(np.sum((y - y_bar) ** 2) / (n_obs - 1))) if n_obs >= 2 else 0.0
-    idx = np.random.default_rng(seed).integers(0, n_obs, size=(m_trials, n))
-    sample_means = np.sum(y[idx], axis=1) / float(n)
-    mean_of_means = float(np.sum(sample_means) / m_trials)
-    empirical_se = float(np.sqrt(np.sum((sample_means - mean_of_means) ** 2) / (m_trials - 1)))
-    return {"n": n, "sample_means": sample_means, "mean_of_means": mean_of_means,
-            "empirical_se": empirical_se, "theoretical_se": float(s / np.sqrt(n))}
-
-
 def t_confidence_interval(delays_ms, confidence_level: float = 0.95) -> dict:
     """
     MA301 Topic: Interval Estimation — Student's t Confidence Interval (unknown population sigma).
@@ -116,11 +93,11 @@ def t_confidence_interval(delays_ms, confidence_level: float = 0.95) -> dict:
             "low": float(mean - moe), "high": float(mean + moe)}
 
 
-def simple_linear_regression(x_counts, y_delays, sla_threshold_ms: float, confidence_level: float = 0.95) -> dict:
+def simple_linear_regression(x_counts, y_delays, sla_threshold_ms: float) -> dict:
     """
-    MA301 Topic: Simple Linear Regression (OLS), Correlation r, Mean Response CI & Single-Window PI.
+    MA301 Topic: Simple Linear Regression (OLS), Correlation r & In-Range SLA Crossing.
     Formula: b1 = S_xy/S_xx, b0 = y_bar - b1*x_bar, SSE = ∑e_i^2, s = sqrt(SSE/(m-2)), R^2 = 1 - SSE/S_yy.
-    Inputs/Outputs: Window counts & delays across m windows -> OLS fit, 100-pt CI/PI bands, in-range SLA crossings.
+    Inputs/Outputs: Window counts & delays across m windows -> OLS fit, residuals, trend grid & SLA crossing.
     Guard: Requires m >= 3 and S_xx > 0; evaluates strictly inside [min(x), max(x)] (zero extrapolation).
     """
     x_raw, y_raw = np.asarray(x_counts, dtype=float), np.asarray(y_delays, dtype=float)
@@ -130,10 +107,9 @@ def simple_linear_regression(x_counts, y_delays, sla_threshold_ms: float, confid
     m = int(x.size)
     if m <= 2 or float(np.sum((x - np.sum(x) / m) ** 2)) <= 1e-12:
         return {"is_valid": False, "m": m, "x_min": 0.0, "x_max": 0.0, "b0": 0.0, "b1": 0.0, "r": 0.0,
-                "r_squared": 0.0, "sse": 0.0, "s": 0.0, "t_crit": 0.0, "y_hat": np.array([]), "residuals": np.array([]),
-                "x_grid": np.array([]), "y_grid_hat": np.array([]), "ci_low": np.array([]), "ci_high": np.array([]),
-                "pi_low": np.array([]), "pi_high": np.array([]), "trend_already_above": False,
-                "trend_cross_x": None, "pi_already_above": False, "pi_cross_x": None}
+                "r_squared": 0.0, "sse": 0.0, "s": 0.0, "y_hat": np.array([]), "residuals": np.array([]),
+                "x_grid": np.array([]), "y_grid_hat": np.array([]), "trend_already_above": False,
+                "trend_cross_x": None}
 
     x_bar, y_bar = float(np.sum(x) / m), float(np.sum(y) / m)
     s_xx, s_yy = float(np.sum((x - x_bar) ** 2)), float(np.sum((y - y_bar) ** 2))
@@ -150,20 +126,12 @@ def simple_linear_regression(x_counts, y_delays, sla_threshold_ms: float, confid
     x_min, x_max = float(np.min(x)), float(np.max(x))
     x_grid = np.linspace(x_min, x_max, 100)
     y_grid_hat = b0 + b1 * x_grid
-    t_crit = float(t.ppf(1.0 - (1.0 - confidence_level) / 2.0, df=m - 2))
-    dist_term = (1.0 / m) + ((x_grid - x_bar) ** 2) / s_xx
-    ci_half, pi_half = t_crit * s * np.sqrt(dist_term), t_crit * s * np.sqrt(1.0 + dist_term)
-    pi_high = y_grid_hat + pi_half
 
     trend_already_above = bool(np.min(y_grid_hat) >= sla_threshold_ms)
     cand_x = (sla_threshold_ms - b0) / b1 if b1 > 0.0 else -1.0
     trend_cross_x = float(cand_x) if (b1 > 0.0 and not trend_already_above and x_min <= cand_x <= x_max) else None
-    pi_already_above = bool(np.min(pi_high) >= sla_threshold_ms) or bool(b1 >= 0.0 and pi_high[0] >= sla_threshold_ms)
-    pi_hits = x_grid[pi_high >= sla_threshold_ms] if (b1 >= 0.0 and not pi_already_above) else np.array([])
-    pi_cross_x = float(pi_hits[0]) if pi_hits.size > 0 else None
 
     return {"is_valid": True, "m": m, "x_min": x_min, "x_max": x_max, "b0": b0, "b1": b1, "r": r,
-            "r_squared": r_squared, "sse": sse, "s": s, "t_crit": t_crit, "y_hat": y_hat, "residuals": residuals,
-            "x_grid": x_grid, "y_grid_hat": y_grid_hat, "ci_low": y_grid_hat - ci_half, "ci_high": y_grid_hat + ci_half,
-            "pi_low": y_grid_hat - pi_half, "pi_high": pi_high, "trend_already_above": trend_already_above,
-            "trend_cross_x": trend_cross_x, "pi_already_above": pi_already_above, "pi_cross_x": pi_cross_x}
+            "r_squared": r_squared, "sse": sse, "s": s, "y_hat": y_hat, "residuals": residuals,
+            "x_grid": x_grid, "y_grid_hat": y_grid_hat, "trend_already_above": trend_already_above,
+            "trend_cross_x": trend_cross_x}

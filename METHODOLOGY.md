@@ -1,4 +1,4 @@
-# Methodology — App Traffic & Speed Analyzer
+# Analyzing SLA performance, breach probabilities, and predicting future trends using descriptive statistics, probability rules, Poisson distribution, confidence intervals, correlation, and regression.
 
 This file explains how every number on the dashboard is calculated. The dashboard itself shows only
 plain-English results; the formulas, the reasons behind each choice, and the code locations are here.
@@ -19,7 +19,7 @@ sample_data.csv / your CSV
 data_loader.py     → cleans rows, converts delays to ms, groups requests into time windows
         │
         ▼
-stats_formulas.py  → runs the 5 statistical methods with plain NumPy sums and means
+stats_formulas.py  → runs the 4 statistical methods with plain NumPy sums and means
         │
         ▼
 app.py             → sidebar controls, cards, charts, and plain-English verdicts
@@ -28,7 +28,7 @@ app.py             → sidebar controls, cards, charts, and plain-English verdic
 | File | Job |
 | --- | --- |
 | `data_loader.py` | `create_sample_csv`, `ensure_sample_csv`, `clean_events`, `make_windows` |
-| `stats_formulas.py` | The 5 formula functions listed below |
+| `stats_formulas.py` | The 4 formula functions listed below |
 | `app.py` | User interface only, no statistics are calculated here |
 | `.streamlit/config.toml` | Light colour theme |
 | `requirements.txt` | Libraries: streamlit, pandas, numpy, scipy, plotly |
@@ -56,7 +56,7 @@ by hand with NumPy so each step matches the textbook.
 
 ---
 
-## 3. The five statistical methods (`stats_formulas.py`)
+## 3. The four statistical methods (`stats_formulas.py`)
 
 ### 3.1 Descriptive statistics & SLA pass rate — `descriptive_and_sla_summary()`
 
@@ -101,23 +101,7 @@ into about 18 bins and the Poisson probabilities inside each bin are summed.
 
 ---
 
-### 3.3 Sampling distribution & Central Limit Theorem — `clt_simulation()`
-
-| Quantity | Formula |
-| --- | --- |
-| Mean of trial r | $\bar{x}_r = \frac{1}{n}\sum_{i=1}^{n} y_{r,i}$ |
-| Simulated standard error | standard deviation (ddof = 1) of the 1,000 trial means |
-| Theoretical standard error | $SE = \frac{s}{\sqrt{n}}$ |
-
-**Shown in:** Tab 2, three histograms (n = 5, the selected n, n = 100) and the comparison table.
-
-**How it works:** 1,000 random samples of size n are drawn with replacement (fixed seed 42). Even though
-individual delays are skewed, the sample means become narrower and more bell-shaped as n grows. The
-textbook guideline is n ≥ 30. The simulated SE should be close to s / √n.
-
----
-
-### 3.4 Student's t confidence interval — `t_confidence_interval()`
+### 3.3 Student's t confidence interval — `t_confidence_interval()`
 
 $$\bar{y} \pm t_{\alpha/2,\,N-1}\cdot\frac{s}{\sqrt{N}}, \qquad \alpha = 1 - C$$
 
@@ -133,7 +117,7 @@ limit while the *p95* is above it. That is why mean-only monitoring misses tail 
 
 ---
 
-### 3.5 Simple linear regression & prediction interval — `simple_linear_regression()`
+### 3.4 Simple linear regression — `simple_linear_regression()`
 
 Data: one point per window in `reg_windows`, x = requests in the window, y = window p95 delay
 (or window mean delay, chosen under Advanced settings).
@@ -148,21 +132,14 @@ Data: one point per window in `reg_windows`, x = requests in the window, y = win
 | Residual standard error | $s = \sqrt{\frac{SSE}{m-2}}$ |
 | Coefficient of determination | $R^2 = 1 - \frac{SSE}{S_{yy}}$ |
 | Correlation | $r = \text{sign}(b_1)\sqrt{R^2}$ |
-| Mean response CI | $\hat{y}_0 \pm t_{\alpha/2,\,m-2}\cdot s\sqrt{\frac{1}{m} + \frac{(x_0-\bar{x})^2}{S_{xx}}}$ |
-| Single-window prediction interval | $\hat{y}_0 \pm t_{\alpha/2,\,m-2}\cdot s\sqrt{1 + \frac{1}{m} + \frac{(x_0-\bar{x})^2}{S_{xx}}}$ |
 
 **Shown in:** top card 4 ("Danger traffic limit"), Tab 3 verdict, model cards, scatter chart, residual chart.
 
-**Danger limit and early warning**
-- *Danger limit* = where the trend line crosses the speed limit: $x = \frac{T - b_0}{b_1}$, used only if
-  $b_1 > 0$ and the point lies inside the observed traffic range.
-- *Early warning* = first traffic level (on a 100-point grid) where the upper edge of the prediction
-  interval reaches the speed limit. One busy window may already miss the SLA from here.
+**Danger limit**
+- *Danger limit* = where the fitted trend line crosses the speed limit: $x = \frac{T - b_0}{b_1}$, used only if
+  $b_1 > 0$ and the point lies inside the observed traffic range $[\min(x), \max(x)]$.
 
-**Why is the prediction interval wider than the mean CI?** The extra "1 +" inside the square root adds the
-random scatter of a single window around the line. The mean CI only covers uncertainty in the line itself.
-
-**No extrapolation:** all bands are drawn only between the smallest and largest observed traffic.
+**No extrapolation:** the trend line is drawn only between the smallest and largest observed traffic.
 Real queues slow down non-linearly near full capacity, so a straight line must not be extended.
 
 **Residual plot:** residuals should scatter randomly around 0. A curve or a widening fan shape means the
@@ -178,9 +155,8 @@ straight-line model is too simple at high load.
 | --- | --- | --- |
 | Descriptive stats & pass rate | `descriptive_and_sla_summary()` | Top cards 1–3, Tab 1 table, Tab 2 histogram |
 | Poisson arrival check | `poisson_check()` | Tab 1 verdict and Poisson chart |
-| Central Limit Theorem | `clt_simulation()` | Tab 2 three histograms and SE table |
 | t confidence interval | `t_confidence_interval()` | Tab 2 confidence range chart |
-| Linear regression & PI | `simple_linear_regression()` | Top card 4, Tab 3 |
+| Simple linear regression | `simple_linear_regression()` | Top card 4, Tab 3 |
 
 ---
 
@@ -188,14 +164,15 @@ straight-line model is too simple at high load.
 
 1. **Correlation is not causation.** Busy hours may also have other load (backups, batch jobs).
 2. **Straight-line model.** Real congestion curves upward near full capacity; check the residual plot.
-3. **No prediction beyond observed traffic.** The tool only describes the range seen in the data.
-4. **Sample data is simulated.** `sample_data.csv` is generated with fixed seed 42 for repeatable demos.
-   For the final report, replace it with a cited, anonymised real log.
+3. **Average trend vs. individual spikes.** The danger limit marks where the *average* trend line crosses
+   the speed limit—individual random spikes can still miss the goal at lower traffic, so keep a safety buffer.
+4. **No prediction beyond observed traffic.** The tool only describes the range seen in the data.
+5. **Simulated dataset.** `sample_data.csv` is synthetically generated (7 days, 168 hourly windows, 5,038 rows) using a fixed random seed (`RANDOM_SEED = 42`) for repeatable analysis. It models realistic server traffic with daily cycles, random bursts, and latency spikes, and is fully reproducible via `data_loader.py`.
 
 ---
 
 ## 6. Reproducibility
 
-- `RANDOM_SEED = 42` is used for the sample data and the CLT simulation.
+- `RANDOM_SEED = 42` is used for generating `sample_data.csv`.
 - The same CSV and settings always produce the same numbers.
 - Run: `pip install -r requirements.txt` then `streamlit run app.py`.

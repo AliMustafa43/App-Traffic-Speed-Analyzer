@@ -4,10 +4,8 @@ Streamlit dashboard: reads a request log, cleans it (data_loader.py), runs the s
 (stats_formulas.py), and shows plain-English results. Formulas and viva notes live in METHODOLOGY.md.
 """
 
-import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import streamlit as st
 
 import data_loader
@@ -85,7 +83,6 @@ with st.sidebar:
         window_size = st.selectbox("Time window", ["5 min", "15 min", "1 hour"], index=2)
         min_req = int(st.slider("Min requests per window (regression)", 1, 30, 5))
         target_pct = float(st.slider("Target % of fast requests", 80, 99, 95))
-        selected_n = int(st.select_slider("CLT sample size (n)", options=[5, 15, 30, 50, 100], value=30))
         conf_str = st.selectbox("Confidence level", ["90%", "95%", "99%"], index=1)
         conf_level = int(conf_str[:-1]) / 100.0
         reg_choice = st.radio("Regression target", [f"Window p{target_pct:.0f}% delay", "Window mean delay"])
@@ -106,7 +103,7 @@ ci = stats_formulas.t_confidence_interval(delays, conf_level)
 
 y_col = "target_pct_delay_ms" if reg_choice.startswith("Window p") else "mean_delay_ms"
 reg = stats_formulas.simple_linear_regression(
-    reg_win["request_count"].to_numpy(), reg_win[y_col].to_numpy(), sla_ms, conf_level
+    reg_win["request_count"].to_numpy(), reg_win[y_col].to_numpy(), sla_ms
 )
 
 total_reqs = summary["n"]
@@ -121,13 +118,18 @@ max_count = int(all_win["request_count"].max()) if not all_win.empty else 0
 
 # --- HEADER & ABOUT ---
 st.title("App Traffic & Speed Analyzer")
-subtitle = "Find out how much traffic your app can handle before it becomes too slow."
+subtitle = (
+    "Analyzing SLA performance, breach probabilities, and predicting future trends using descriptive statistics, "
+    "probability rules, Poisson distribution, confidence intervals, correlation, and regression."
+)
 if use_sample:
     subtitle += " · Showing sample data. Upload your own CSV in the sidebar."
 st.caption(subtitle)
 
 with st.expander("About this tool", expanded=False):
     st.markdown(
+        "**Project:** Analyzing SLA performance, breach probabilities, and predicting future trends using descriptive "
+        "statistics, probability rules, Poisson distribution, confidence intervals, correlation, and regression.\n\n"
         "**What it does:** Reads a log of requests (when each request arrived and how long the server took to reply) "
         "and tells you whether your app meets its speed goal, how bursty the traffic is, and at what traffic level "
         "the app starts getting too slow.\n\n"
@@ -154,16 +156,7 @@ elif reg["trend_already_above"]:
     danger_val, danger_sub = "Over limit always", f"Even quiet {plural_unit} exceed limit"
 elif reg["trend_cross_x"] is not None:
     danger_val = f"{round(reg['trend_cross_x']):,} req/{short_unit}"
-    if reg["pi_cross_x"] is not None:
-        danger_sub = f"Early warning starts at {round(reg['pi_cross_x']):,} req/{short_unit}"
-    else:
-        danger_sub = "Early warning from lowest load"
-elif reg["pi_already_above"] or reg["pi_cross_x"] is not None:
-    danger_val = "Watch peak bursts"
-    if reg["pi_cross_x"] is not None:
-        danger_sub = f"Early warning starts at {round(reg['pi_cross_x']):,} req/{short_unit}"
-    else:
-        danger_sub = "Individual bursts may exceed limit"
+    danger_sub = f"Trend line crosses {sla_ms:,.0f} ms"
 else:
     danger_val = "Safe in this range"
     danger_sub = f"Tested up to {round(reg['x_max']):,} req/{short_unit}"
@@ -331,44 +324,6 @@ with tab2:
         f"requests, which is why the slowest {100 - target_pct:.0f}% is a better speed check than the average."
     )
 
-    st.caption(
-        "Next: can we trust the average? We repeatedly pick random groups of requests and average each group "
-        "(Central Limit Theorem). Bigger groups give narrower, more bell-shaped results."
-    )
-
-    panel_ns = [5, selected_n if selected_n in (15, 30, 50) else 30, 100]
-    sims = [stats_formulas.clt_simulation(delays, k_val, 1000) for k_val in panel_ns]
-    titles = [f"Average of {s['n']} requests" + (" (selected)" if s["n"] == selected_n else "") for s in sims]
-
-    clt_fig = make_subplots(rows=1, cols=3, subplot_titles=titles, shared_xaxes=True)
-    for idx, (s, col_hex) in enumerate(zip(sims, [AMBER, INDIGO, GREEN]), start=1):
-        clt_fig.add_trace(go.Histogram(x=s["sample_means"], nbinsx=30, name=titles[idx - 1], marker_color=col_hex), row=1, col=idx)
-        clt_fig.update_xaxes(title_text="Average delay (ms)", row=1, col=idx, showgrid=False, linecolor="#E2E8F0")
-        clt_fig.update_yaxes(title_text="Sample groups (of 1,000)" if idx == 1 else "", row=1, col=idx, gridcolor="#E2E8F0")
-    clt_fig.update_layout(
-        title=dict(text="Why averages become reliable as you collect more requests (CLT)", x=0.0, xanchor="left", y=0.95, yanchor="top"),
-        paper_bgcolor="#FFFFFF",
-        plot_bgcolor="#FFFFFF",
-        height=330,
-        margin=dict(l=55, r=25, t=85, b=55),
-        showlegend=False,
-    )
-    st.plotly_chart(clt_fig, width="stretch")
-
-    se_df = pd.DataFrame(
-        [
-            (titles[i], f"{s['mean_of_means']:,.1f} ms", f"{s['empirical_se']:,.1f} ms", f"{s['theoretical_se']:,.1f} ms")
-            for i, s in enumerate(sims)
-        ],
-        columns=["Sample group size", "Average across 1,000 groups", "Simulated wobble (SE)", "Formula wobble (s / √n)"],
-    )
-    st.dataframe(se_df, width="stretch", hide_index=True)
-    sel_sim = sims[panel_ns.index(selected_n)]
-    st.caption(
-        f"Wobble shrinks as groups grow (standard error = spread ÷ √n). For groups of {selected_n}, the formula predicts "
-        f"{sel_sim['theoretical_se']:.1f} ms and the simulation measured {sel_sim['empirical_se']:.1f} ms."
-    )
-
     ci_fig = go.Figure(
         go.Scatter(
             x=[ci["mean"]],
@@ -413,11 +368,6 @@ with tab3:
                 f"More traffic {strength_word}increases delay (R² = {r_squared * 100:.0f}%). "
                 f"Add server capacity before traffic hits {round(reg['trend_cross_x']):,} requests/{singular_unit}."
             )
-        elif reg["pi_cross_x"] is not None or reg["pi_already_above"]:
-            st.warning(
-                f"Average delay stays below {sla_ms:,.0f} ms, but individual busy {plural_unit} "
-                f"can spike past the limit inside the shaded band (R² = {r_squared * 100:.0f}%)."
-            )
         else:
             st.success(
                 f"Delay stays safely under {sla_ms:,.0f} ms across the entire tested range "
@@ -443,18 +393,6 @@ with tab3:
         )
 
         r_fig = go.Figure()
-        r_fig.add_trace(
-            go.Scatter(
-                x=np.concatenate([reg["x_grid"], reg["x_grid"][::-1]]),
-                y=np.concatenate([reg["pi_high"], reg["pi_low"][::-1]]),
-                fill="toself",
-                fillcolor="rgba(245,158,11,0.15)",
-                line=dict(color="rgba(245,158,11,0.35)"),
-                name="Warning zone (PI)",
-            )
-        )
-        r_fig.add_trace(go.Scatter(x=reg["x_grid"], y=reg["ci_high"], mode="lines", line=dict(color=BLUE, dash="dash", width=1.4), name="Mean range"))
-        r_fig.add_trace(go.Scatter(x=reg["x_grid"], y=reg["ci_low"], mode="lines", line=dict(color=BLUE, dash="dash", width=1.4), showlegend=False))
         for passed, lbl, col_hex in [(True, "Safe", GREEN), (False, "Too slow", RED)]:
             sub = reg_win[reg_win["sla_passed"] == passed]
             if not sub.empty:
@@ -462,13 +400,6 @@ with tab3:
         r_fig.add_trace(go.Scatter(x=reg["x_grid"], y=reg["y_grid_hat"], mode="lines", name="Trend line", line=dict(color=INDIGO, width=3)))
         r_fig.add_hline(y=sla_ms, line_color=RED, line_width=2, annotation_text=f"Speed limit ({sla_ms:,.0f} ms)", annotation_position="top left")
 
-        if reg["pi_cross_x"] is not None:
-            r_fig.add_vline(x=reg["pi_cross_x"], line_dash="dot", line_color=AMBER, line_width=2)
-            r_fig.add_annotation(
-                x=reg["pi_cross_x"], y=0.10, yref="paper", xanchor="left", xshift=5,
-                text=f"Early warning ({round(reg['pi_cross_x']):,} req/{short_unit})",
-                showarrow=False, font=dict(color="#B45309", size=11.5), bgcolor="rgba(255,255,255,0.9)",
-            )
         if reg["trend_cross_x"] is not None:
             r_fig.add_vline(x=reg["trend_cross_x"], line_dash="dot", line_color=RED, line_width=2)
             r_fig.add_annotation(
@@ -489,9 +420,8 @@ with tab3:
         sign_word = "+" if b1 >= 0 else "−"
         st.caption(
             f"How to read this: the solid line is the best straight-line fit (linear regression): delay ≈ {b0:,.0f} "
-            f"{sign_word} {abs(b1):.1f} × requests. Dashed lines show where the average delay likely sits; the shaded band "
-            f"shows where a single busy {singular_unit} could land (prediction interval). Lines stop at the busiest "
-            f"{singular_unit} in your data, so the tool never guesses beyond it."
+            f"{sign_word} {abs(b1):.2f} × requests. The trend line stops at the busiest "
+            f"{singular_unit} in your data, so the tool never guesses beyond the observed traffic range."
         )
 
         res_fig = go.Figure(go.Scatter(x=reg["y_hat"], y=reg["residuals"], mode="markers", name="Prediction error", marker=dict(color=INDIGO, size=8)))
@@ -518,13 +448,12 @@ with st.expander("How this is calculated", expanded=False):
         f"- **Slowest {100 - target_pct:.0f}%:** the {target_pct:.0f}th percentile of all delays.\n"
         f"- **Traffic bursts:** requests are counted per {singular_unit} (including empty ones) and compared with a "
         "Poisson distribution, the pattern of steady random arrivals.\n"
-        "- **Reliable average:** 1,000 random groups of requests are averaged to show how the average settles "
-        "(Central Limit Theorem); the range for the true average uses a Student's t confidence interval.\n"
+        "- **Reliable average:** the range for the true average delay uses a Student's t confidence interval "
+        "(used because the true spread of all possible requests is unknown).\n"
         f"- **Danger traffic limit:** a straight line is fitted to delay vs. requests per {singular_unit} "
         f"(linear regression, using {plural_unit} with at least {min_req} requests). The danger limit is where that "
-        "line crosses your speed limit; the early warning is where the prediction band crosses it. Nothing is "
-        "predicted beyond the busiest period in your data.\n"
-        f"- **Repeatable results:** random steps use a fixed seed ({stats_formulas.RANDOM_SEED}), so the same data "
-        "always gives the same answer."
+        "trend line crosses your speed limit. Nothing is predicted beyond the busiest period in your data.\n"
+        f"- **Repeatable results:** the built-in sample data uses a fixed seed ({stats_formulas.RANDOM_SEED}), so "
+        "the same data always gives the same answer."
     )
     st.caption("Full formulas and step-by-step explanations are in METHODOLOGY.md in the project folder.")
