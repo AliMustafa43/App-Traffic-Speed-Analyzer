@@ -10,7 +10,3 @@ __pycache__/
 
 # Streamlit secrets
 .streamlit/secrets.toml
-
-# Raw Kaggle dataset (do not commit until redistribution terms are checked)
-data/train.csv
-data/*.csv

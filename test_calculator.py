@@ -203,6 +203,16 @@ def test_streamlit_interface():
                 at.radio[0].set_value(option).run()
                 assert not at.exception, f"Target {option} raised exception: {at.exception}"
 
+            # User clicks "Remove dataset" -> clears default CSV and shows upload screen
+            at.button(key="remove_default_btn").click().run()
+            assert not at.exception, f"Remove dataset button raised exception: {at.exception}"
+            assert any("Upload a CSV file above" in info.value for info in at.info)
+
+            # User clicks "Reload default data/train.csv" -> restores preloaded dataset
+            at.button(key="reload_default_btn").click().run()
+            assert not at.exception, f"Reload default button raised exception: {at.exception}"
+            assert len(at.radio) == 1
+
             st_warnings = [
                 f"{w.category.__name__}: {w.message}"
                 for w in caught

@@ -15,7 +15,7 @@ A beginner-friendly university Probability & Statistics Streamlit application th
 | `stats_formulas.py` | Mean, sample standard deviation, reverse Z-score promise, theoretical & actual late rates, Q-Q data |
 | `METHODOLOGY.md` | Detailed explanation of formulas, statistical assumptions, validation, and limitations |
 | `test_calculator.py` | Automated unit and Streamlit UI verification tests |
-| `data/` | Folder where you place the Kaggle `train.csv` file (`data/train.csv` is ignored by Git) |
+| `data/` | Contains the preloaded Kaggle `train.csv` dataset (`data/train.csv`) |
 | `.streamlit/config.toml` | Light UI theme configuration |
 | `requirements.txt` | Python package dependencies (`streamlit`, `pandas`, `numpy`, `scipy`, `plotly`) |
 
@@ -25,12 +25,8 @@ A beginner-friendly university Probability & Statistics Streamlit application th
 
 This project uses the public [Food Delivery Dataset on Kaggle](https://www.kaggle.com/datasets/gauravmalik26/food-delivery-dataset) (`train.csv`, target column `Time_taken(min)`).
 
-1. Download the dataset from Kaggle and extract `train.csv`.
-2. Choose either option:
-   - **Automatic local loading:** Save the file at `data/train.csv` in this project folder.
-   - **Direct upload:** Run the app without `data/train.csv` and upload `train.csv` directly in the browser.
-
-> `data/train.csv` is excluded in `.gitignore` so the raw Kaggle CSV is not accidentally committed to a public GitHub repository.
+- **Preloaded at startup:** `data/train.csv` loads automatically when the app opens.
+- **Optional removal / custom CSV:** Any user can click **Remove dataset** to clear the preloaded file and upload their own CSV (or reload `data/train.csv` anytime).
 
 ---
 

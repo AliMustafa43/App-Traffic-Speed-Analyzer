@@ -168,26 +168,55 @@ def render_viva_section() -> None:
 
 def load_active_dataset():
     """
-    Load data/train.csv automatically when available; otherwise show a clean
-    upload interface and Kaggle download instructions.
+    Load data/train.csv automatically at startup when available.
+    Visitors can remove the preloaded dataset at any time and upload their own CSV,
+    or reload data/train.csv again with one click.
     """
     has_default = data_loader.default_dataset_exists()
+
+    if "use_default_csv" not in st.session_state:
+        st.session_state["use_default_csv"] = True
+
     uploaded_file = None
 
-    if has_default:
-        with st.expander("Dataset source: data/train.csv (click to upload a different CSV)", expanded=False):
-            st.caption(
-                "Using the local Kaggle file at `data/train.csv`. You can upload another CSV containing "
-                "a `Time_taken(min)` column below if you want to test a different file."
-            )
-            uploaded_file = st.file_uploader("Upload an alternative CSV file", type=["csv"], key="alt_csv")
+    if has_default and st.session_state["use_default_csv"]:
+        with st.container(border=True):
+            bar_left, bar_right = st.columns([3.5, 1.2])
+            with bar_left:
+                st.markdown(
+                    "**Active dataset:** `data/train.csv` *(preloaded automatically on startup)*"
+                )
+                st.caption(
+                    "You can remove this dataset to upload your own CSV, or upload a replacement below."
+                )
+            with bar_right:
+                if st.button("Remove dataset", width="stretch", key="remove_default_btn"):
+                    st.session_state["use_default_csv"] = False
+                    st.rerun()
+
+            with st.expander("Upload a different CSV file instead", expanded=False):
+                uploaded_file = st.file_uploader(
+                    "Choose a CSV file containing a `Time_taken(min)` column",
+                    type=["csv"],
+                    key="alt_csv",
+                )
     else:
         with st.container(border=True):
             st.subheader("Upload Food Delivery Dataset (`train.csv`)")
-            st.markdown(
-                "No local dataset was found at `data/train.csv`. Upload `train.csv` below to run the "
-                "calculator on real delivery records."
-            )
+            if has_default:
+                st.markdown(
+                    "The preloaded `data/train.csv` dataset has been removed. Upload your own CSV below, "
+                    "or restore the default dataset anytime."
+                )
+                if st.button("Reload default data/train.csv", key="reload_default_btn"):
+                    st.session_state["use_default_csv"] = True
+                    st.rerun()
+            else:
+                st.markdown(
+                    "No local dataset was found at `data/train.csv`. Upload `train.csv` below to run the "
+                    "calculator on real delivery records."
+                )
+
             uploaded_file = st.file_uploader(
                 "Choose a CSV file containing a `Time_taken(min)` column",
                 type=["csv"],
@@ -198,8 +227,7 @@ def load_active_dataset():
                 **How to get the Kaggle dataset:**
                 1. Open the public [Food Delivery Dataset on Kaggle](https://www.kaggle.com/datasets/gauravmalik26/food-delivery-dataset).
                 2. Download and extract the dataset archive to get `train.csv`.
-                3. Either upload `train.csv` using the button above, or save it locally as `data/train.csv`
-                   and refresh this page.
+                3. Upload `train.csv` using the button above (or save it locally as `data/train.csv`).
                 """
             )
 
@@ -213,8 +241,8 @@ def load_active_dataset():
             st.stop()
         return raw_df, source_label
 
-    if has_default:
-        source_label = "data/train.csv (local dataset)"
+    if has_default and st.session_state["use_default_csv"]:
+        source_label = "data/train.csv (preloaded dataset)"
         try:
             raw_df = data_loader.load_csv_file(data_loader.DEFAULT_DATA_PATH)
         except Exception as exc:
@@ -224,7 +252,7 @@ def load_active_dataset():
         return raw_df, source_label
 
     # No file available yet — stop cleanly without showing fabricated results
-    st.info("Upload `train.csv` above (or add `data/train.csv`) to calculate delivery guarantees.")
+    st.info("Upload a CSV file above to calculate delivery guarantees.")
     render_viva_section()
     st.stop()
 
