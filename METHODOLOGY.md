@@ -1,125 +1,98 @@
 # Methodology — Food Delivery 95% Guarantee Calculator
 
-This document explains the business problem, dataset handling, statistical formulas, validation steps, and limitations behind the **Food Delivery 95% Guarantee Calculator**.
+This document explains the business problem, dataset handling, statistical formulas, empirical adjustment, validation steps, and limitations behind the **Food Delivery 95% Guarantee Calculator**.
 
 ---
 
-## 1. Business Problem
+## 1. The Complete Story in Simple Words
 
-Food delivery platforms and restaurants need to quote a delivery time (for example, *"Delivered within 42 minutes"*) before a customer places an order:
-
-- If the quoted time is **too short**, too many orders arrive late and customers lose trust.
-- If the quoted time is **too long**, the service looks slow and customers may order elsewhere.
-
-**Goal:** Use historical delivery times to compute a delivery-time promise $T$ such that at least **90%**, **95%**, or **99%** of orders are expected to arrive on time under a **Normal Distribution**, and then check how well that promise performs on separate, unseen delivery records.
+We collect delivery records. We calculate the average (Mean) and variation (Standard Deviation). The **Normal Distribution** gives us an initial delivery-time promise using the **Reverse Z-Score**. We test that promise against separate later orders. When the Normal model turns out to be too optimistic for slower deliveries, we count actual earlier training orders (**Empirical Probability**) to find the smallest whole-minute threshold that meets our target, and then test that better threshold on the same untouched later orders.
 
 ---
 
-## 2. Dataset
+## 2. Dataset & Cleaning (`data_loader.py`)
 
-- **Source:** Public Kaggle [Food Delivery Dataset](https://www.kaggle.com/datasets/gauravmalik26/food-delivery-dataset) (`train.csv`).
-- **Target column:** `Time_taken(min)` (actual delivery duration in minutes).
-- **Optional date column:** `Order_Date` (used only for chronological train/validation splitting when reliably parseable).
-- **Expected size:** Approximately 45,593 rows and 20 columns in the original Kaggle file. The app always verifies and displays the actual row and column counts from the loaded CSV rather than hardcoding them.
+- **Source:** Public Kaggle [Food Delivery Dataset](https://www.kaggle.com/datasets/gauravmalik26/food-delivery-dataset) (`data/train.csv`, 45,593 rows and 20 columns).
+- **Target variable:** `Time_taken(min)` (actual delivery time in minutes).
+- **Date column:** `Order_Date` (used only for the chronological 70% / 30% split).
 
-The remaining columns (weather, rider ratings, vehicle type, traffic, etc.) are intentionally not used so the project stays focused on the core Probability & Statistics method.
-
----
-
-## 3. Data Cleaning (`data_loader.py`)
-
-Before any calculation runs, `clean_delivery_data()` performs simple, transparent cleaning:
-
-1. **Trim column headers:** Removes leading/trailing spaces from CSV column names.
-2. **Check required column:** Verifies that `Time_taken(min)` is present.
-3. **Convert to numeric:** Strips an optional leading `(min)` text label (present in the raw Kaggle CSV, e.g., `"(min) 24"`) and converts values strictly to numbers. Invalid or non-numeric entries become missing (`NaN`).
-4. **Filter invalid records:** Removes rows with missing, non-finite (`inf`/`-inf`), zero, or negative delivery times.
-5. **Preserve real variation:** Genuine slow deliveries are **never** deleted as outliers, and missing values are **never** replaced with averages (imputation would artificially reduce variation and bias the promise).
-6. **Audit trail:** Counts of original rows, removed rows by reason, and valid rows kept are reported on the dashboard.
+**Cleaning rules (`clean_delivery_data()`):**
+1. Trim whitespace from column headers.
+2. Verify `Time_taken(min)` exists.
+3. Strip an optional leading `(min)` text label (e.g., `"(min) 24"`) and convert strictly to numeric minutes.
+4. Remove missing, non-numeric, non-finite, zero, and negative rows.
+5. Never replace missing values with averages and never delete genuinely slow deliveries.
 
 ---
 
-## 4. Training / Validation Split (`data_loader.py`)
+## 3. Chronological 70% / 30% Split (`data_loader.py`)
 
-To test whether the model works on unseen orders, cleaned records are divided into:
+- **Earlier 70% (Model / Training data):** Used to calculate the Mean ($\mu$), Standard Deviation ($\sigma$), Normal promise, and empirical whole-minute threshold.
+- **Later 30% (Test / Validation data):** Kept completely separate and used **only** to test how well both promises perform on unseen orders.
 
-- **70% Training set:** Used exclusively to compute the mean ($\mu$) and standard deviation ($\sigma$).
-- **30% Validation set:** Held out completely during model fitting and used only to measure the actual late delivery rate.
-
-**How the split is chosen:**
-- If `Order_Date` is present, at least 95% of valid rows parse cleanly as dates, and there are at least 3 distinct dates, the data is sorted chronologically so the earlier 70% trains the model and the later 30% validates it.
-- Otherwise, a reproducible random 70% / 30% split with fixed seed `42` is used.
+When `Order_Date` is reliably parseable ($\ge 95\%$ valid dates and $\ge 3$ distinct dates), the app splits chronologically (on `data/train.csv`: 31,915 earlier orders from 2022-02-11 to 2022-03-25 for training, and 13,678 later orders from 2022-03-25 to 2022-04-06 for testing). Otherwise it falls back to a reproducible random 70% / 30% split with `seed = 42`.
 
 ---
 
-## 5. Statistical Calculations (`stats_formulas.py`)
-
-### 5.1 Training Mean and Sample Standard Deviation
+## 4. Method A — Normal Distribution & Reverse Z-Score (`stats_formulas.py`)
 
 Using only the $n$ training delivery times $x_1, x_2, \dots, x_n$:
 
-$$\mu = \bar{x} = \frac{1}{n}\sum_{i=1}^{n} x_i$$
+$$\mu = \frac{1}{n}\sum_{i=1}^{n} x_i, \qquad \sigma = \sqrt{\frac{1}{n-1}\sum_{i=1}^{n} (x_i - \bar{x})^2}$$
 
-$$\sigma = s = \sqrt{\frac{1}{n-1}\sum_{i=1}^{n} (x_i - \bar{x})^2}$$
+For a selected on-time target probability $p \in \{0.90, 0.95, 0.99\}$, we find the one-sided upper **Z-Score** $z = \texttt{norm.ppf}(p)$:
 
-In Python:
-- `mu = np.mean(training_times)`
-- `sigma = np.std(training_times, ddof=1)`
-
-### 5.2 Reverse Z-Score Delivery Promise
-
-For a chosen on-time target probability $p \in \{0.90, 0.95, 0.99\}$, we find the **one-sided upper Z-score** $z$ such that $P(Z \le z) = p$:
-
-$$z = \Phi^{-1}(p) = \texttt{scipy.stats.norm.ppf(p)}$$
-
-| Target On-Time Rate ($p$) | Allowed Late Rate ($1 - p$) | One-Sided Reverse Z-Score ($z$) |
+| On-Time Target ($p$) | Allowed Late Rate ($1 - p$) | One-Sided Z-Score ($z$) |
 | --- | --- | --- |
-| 90% | 10% | $\approx 1.2816$ |
-| 95% | 5% | $\approx 1.6449$ |
-| 99% | 1% | $\approx 2.3263$ |
+| 90% of orders | 10% | $\approx 1.2816$ |
+| 95% of orders | 5% | $\approx 1.6449$ |
+| 99% of orders | 1% | $\approx 2.3263$ |
 
-> **Why $1.6449$ and not $1.96$ for 95%?**
-> $1.96$ leaves 2.5% in *each* tail (two-sided 95% interval). Here we only care about deliveries arriving *late* (the upper tail). An order that arrives early is still on time, so the entire 5% late allowance sits in the upper tail, giving $z \approx 1.6449$.
+We work backwards (reverse Z-score) to find the exact delivery time and round **up** to the next whole minute:
 
-We then solve the Z-score equation $z = \frac{T - \mu}{\sigma}$ in reverse for the exact delivery promise $T$:
+$$T = \mu + z \cdot \sigma, \qquad T_{\text{normal}} = \lceil T \rceil$$
 
-$$T = \mu + z \cdot \sigma$$
+The theoretical Normal probability of a late delivery (strictly greater than $T_{\text{normal}}$) is:
 
-Finally, we **round $T$ up** to the next whole minute:
-
-$$T_{\text{promise}} = \lceil T \rceil$$
-
-Rounding upward gives customers a clean whole-minute promise and ensures the theoretical late probability does not increase above $1 - p$.
-
-### 5.3 Theoretical vs. Empirical Late Probability
-
-A delivery is defined as **late** strictly when its delivery time is **greater than** the rounded promise ($X > T_{\text{promise}}$). A delivery arriving at or before $T_{\text{promise}}$ is **on time**.
-
-- **Theoretical Normal late probability** (from the fitted Normal curve):
-
-  $$P_{\text{predicted}}(\text{Late}) = P(X > T_{\text{promise}}) = \texttt{scipy.stats.norm.sf(rounded\_promise, loc=mu, scale=sigma)}$$
-
-- **Actual (empirical) validation late probability** (from the held-out 30% validation orders):
-
-  $$P_{\text{actual}}(\text{Late}) = \frac{\text{Number of validation orders with } x_i > T_{\text{promise}}}{\text{Total validation orders}} = \texttt{np.mean(validation\_times > rounded\_promise)}$$
+$$P_{\text{predicted}}(\text{Late}) = \texttt{norm.sf}(T_{\text{normal}}, \text{loc}=\mu, \text{scale}=\sigma)$$
 
 ---
 
-## 6. Validating the Normal Distribution Assumption
+## 5. Method B — Empirical Whole-Minute Threshold (`stats_formulas.py`)
 
-The calculator never assumes the Normal Distribution fits blindly. It checks suitability in three ways:
+Real delivery times may have more slow orders than a smooth Normal bell curve expects. To find a data-driven adjustment without assuming normality or touching the test data, `calculate_empirical_threshold(training_times, target_probability)` counts actual **training** orders directly:
 
-1. **Histogram with Fitted Normal PDF Overlay:** Visualizes whether training delivery times form a symmetric bell shape matching the fitted Normal curve.
-2. **Normal Q-Q Plot:** Plots ordered training delivery times against theoretical Normal quantiles. Points close to a straight reference line support the Normal assumption; curves or bends at the ends (tails) indicate skewness or non-Normal tail behavior.
-3. **Predicted vs. Actual Late Rate Comparison:** Compares the Normal model's predicted late percentage against the real late percentage observed in the separate validation set:
-   - If $\text{actual late rate} \le 1 - p$, the target was met in this validation sample.
-   - If $\text{actual late rate} > 1 - p$, the app warns that the Normal model underestimated late deliveries in this sample.
+1. Start at the smallest whole-minute delivery time in the training data.
+2. Count how many training orders arrived on time ($\text{delivery time} \le m$).
+3. Compute the empirical on-time share: $\frac{\text{count}(x_i \le m)}{n}$.
+4. Increase $m$ by 1 minute until the empirical on-time share reaches at least $p$.
 
 ---
 
-## 7. Limitations
+## 6. Independent Validation on Later Orders
 
-1. **Non-Normality:** Real food delivery times may be skewed, bounded below by preparation time, or have heavier/lighter tails than a Normal curve.
-2. **Market Scope:** One historical dataset does not represent every city, restaurant type, or delivery fleet.
-3. **No Future Guarantee:** Passing validation on historical data does not guarantee future performance during storms, traffic spikes, holidays, or staffing shortages.
-4. **Statistical Promise vs. Operational Guarantee:** A 95% estimate still expects roughly 5 out of 100 orders to arrive late; it does not mean every single customer receives their order on time.
+An order is **on time** when $\text{delivery time} \le \text{promise}$, and **late** strictly when $\text{delivery time} > \text{promise}$.
+
+Both promises are tested on the **same untouched 30% validation orders**:
+
+- **Reference findings on `data/train.csv` at the 95% target:**
+  - **Normal Distribution estimate:** $\mu = 26.25\text{ min}$, $\sigma = 9.35\text{ min}$, $z = 1.6449 \implies T = 41.63\text{ min} \to \mathbf{42\text{ minutes}}$ (predicted late: $4.61\%$).
+  - **Testing 42 minutes on later orders:** $93.41\%$ on time, $6.59\%$ late ($902 / 13,678$) — missed the 95% target because actual deliveries had more slow orders than the Normal curve expected.
+  - **Empirical check on earlier training orders:** 42 min = $93.67\%$, 43 min = $94.95\%$, **44 min = $96.16\%$** (first whole minute reaching 95%).
+  - **Testing 44 minutes on later orders:** **$95.79\%$ on time**, $4.21\%$ late ($576 / 13,678$) — **met the 95% target in this validation sample.**
+
+---
+
+## 7. Visual Normality Validation
+
+- **Histogram + Fitted Normal Curve:** Compares actual training delivery times (blue bars) against the smooth Normal bell curve (purple line) with a vertical mean marker.
+- **Normal Q-Q Plot:** Plots actual delivery times against expected Normal Z-scores. Dots bending away from the straight red reference line (especially in the tails) show why the Normal curve underestimated slow deliveries.
+
+---
+
+## 8. Limitations
+
+1. Real delivery data may not follow a Normal Distribution.
+2. One historical dataset does not represent all food delivery markets.
+3. Historical test results do not guarantee future delivery performance.
+4. A 95% promise does not mean 100% of orders arrive on time — roughly 5% may still arrive late.
