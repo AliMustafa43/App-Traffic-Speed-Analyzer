@@ -1,104 +1,193 @@
-"""data_loader.py — Simple, transparent CSV loading, cleaning, windowing, and sample generation (MA301)."""
+"""
+data_loader.py — Load, clean, and split food delivery time records.
+
+Designed for the Food Delivery 95% Guarantee Calculator:
+- Loads data/train.csv when present, or a user-uploaded CSV.
+- Cleans the target column Time_taken(min) without inventing missing values.
+- Splits cleaned records into 70% training data and 30% independent validation data.
+"""
 
 import os
 import numpy as np
 import pandas as pd
 
+DEFAULT_DATA_PATH = os.path.join("data", "train.csv")
+TARGET_COLUMN = "Time_taken(min)"
+DATE_COLUMN = "Order_Date"
 RANDOM_SEED = 42
-UNIT_TO_MS = {"ms (×1)": 1.0, "seconds (×1,000)": 1000.0, "minutes (×60,000)": 60000.0}
-WINDOW_FREQ = {"5 min": "5min", "15 min": "15min", "1 hour": "1h"}
 
 
-def create_sample_csv(path: str = "sample_data.csv", seed: int = RANDOM_SEED) -> pd.DataFrame:
-    """Generate 7 days (168 hourly windows, 5,038 actual rows at seed=42) of simulated server logs."""
-    rng = np.random.default_rng(seed)
-    start_time = pd.Timestamp("2026-03-02 00:00:00")
-    hourly_profile = np.array([
-        6.0, 3.0, 1.2, 0.4, 0.8, 4.0, 12.0, 22.0, 34.0, 44.0, 52.0, 62.0,
-        66.0, 56.0, 46.0, 42.0, 45.0, 52.0, 58.0, 64.0, 54.0, 36.0, 20.0, 11.0,
-    ])
-    timestamps, delays_ms = [], []
-
-    for h in range(168):
-        day_factor = 0.68 if (h // 24) >= 5 else 1.04
-        burst_factor = float(rng.gamma(4.5, 1.0 / 4.5))
-        count = int(rng.poisson(max(hourly_profile[h % 24] * day_factor * burst_factor, 0.1)))
-        if h in (0, 167) and count == 0:
-            count = 3
-        if count == 0:
-            continue
-
-        hour_start = start_time + pd.Timedelta(hours=h)
-        offsets = np.sort(rng.uniform(0.0, 3599.0, size=count))
-        delays = rng.lognormal(np.log(170.0 + 3.65 * count), 0.41 + 0.0022 * min(count, 95), size=count)
-        spikes = rng.random(count) < (0.015 + (0.030 if count >= 52 else 0.0))
-        if np.any(spikes):
-            delays[spikes] += rng.uniform(680.0, 1550.0, size=int(np.sum(spikes)))
-
-        for sec, d_ms in zip(offsets, delays):
-            timestamps.append((hour_start + pd.Timedelta(seconds=float(sec))).strftime("%Y-%m-%d %H:%M:%S"))
-            delays_ms.append(round(float(d_ms), 2))
-
-    df = pd.DataFrame({"timestamp": timestamps, "response_time_ms": delays_ms})
-    df.to_csv(path, index=False)
-    return df
+def default_dataset_exists(path: str = DEFAULT_DATA_PATH) -> bool:
+    """Return True if the default Kaggle CSV file exists and is non-empty."""
+    return os.path.isfile(path) and os.path.getsize(path) > 0
 
 
-def ensure_sample_csv(path: str = "sample_data.csv", seed: int = RANDOM_SEED) -> str:
-    """Create sample_data.csv with fixed seed=42 if missing or empty."""
-    if not os.path.exists(path) or os.path.getsize(path) == 0:
-        create_sample_csv(path=path, seed=seed)
-    return path
+def load_csv_file(source) -> pd.DataFrame:
+    """Read a CSV from a file path or a Streamlit uploaded file object."""
+    return pd.read_csv(source)
 
 
-def clean_events(raw_df: pd.DataFrame, time_col: str, delay_col: str, unit_label: str):
-    """Clean raw event rows without imputing blanks; convert delays to ms and return (cleaned_df, audit)."""
-    raw_rows = int(len(raw_df))
-    t_raw, d_raw = raw_df[time_col], raw_df[delay_col]
-    blank_mask = t_raw.isna() | (t_raw.astype(str).str.strip() == "") | d_raw.isna() | (d_raw.astype(str).str.strip() == "")
+def _parse_delivery_times(series: pd.Series) -> pd.Series:
+    """
+    Convert delivery times to numeric minutes.
 
-    parsed_ts = pd.to_datetime(t_raw, errors="coerce", utc=True).dt.tz_localize(None)
-    bad_ts_mask = (~blank_mask) & parsed_ts.isna()
+    The Kaggle Food Delivery Dataset stores values like "(min) 24", while other
+    CSVs may store plain numbers like 24 or "24.5". We strip an optional leading
+    "(min)" label and convert everything else strictly with pd.to_numeric so
+    invalid text becomes NaN.
+    """
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce")
 
-    num_delay = pd.to_numeric(d_raw, errors="coerce") * UNIT_TO_MS.get(unit_label, 1.0)
-    non_num_mask = (~blank_mask) & (~bad_ts_mask) & (~np.isfinite(num_delay))
-    neg_mask = (~blank_mask) & (~bad_ts_mask) & (~non_num_mask) & (num_delay < 0.0)
-    keep_mask = (~blank_mask) & (~bad_ts_mask) & (~non_num_mask) & (num_delay >= 0.0)
+    cleaned_text = (
+        series.astype(str)
+        .str.strip()
+        .str.replace(r"^\(min\)\s*", "", regex=True, case=False)
+        .str.strip()
+    )
+    # Restore genuine missing values before numeric conversion
+    cleaned_text = cleaned_text.where(series.notna(), other=np.nan)
+    return pd.to_numeric(cleaned_text, errors="coerce")
 
-    cleaned = pd.DataFrame({
-        "timestamp": parsed_ts[keep_mask],
-        "delay_ms": num_delay[keep_mask].astype(float),
-    }).sort_values("timestamp").reset_index(drop=True)
 
+def _parse_order_dates(series: pd.Series) -> pd.Series:
+    """
+    Parse Order_Date values into timestamps.
+
+    The Kaggle dataset uses DD-MM-YYYY (for example, "19-03-2022"). We try that
+    format first and fall back to pandas' general date parser if needed.
+    """
+    text = series.astype(str).str.strip()
+    text = text.where(series.notna() & (text != "") & (text.str.lower() != "nan"), other=np.nan)
+
+    parsed_dmy = pd.to_datetime(text, format="%d-%m-%Y", errors="coerce")
+    if parsed_dmy.notna().mean() >= 0.95:
+        return parsed_dmy
+
+    return pd.to_datetime(text, errors="coerce")
+
+
+def clean_delivery_data(raw_df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """
+    Clean raw delivery records and return (cleaned_df, audit_summary).
+
+    Cleaning rules:
+    1. Strip whitespace from column headers.
+    2. Require the target column Time_taken(min).
+    3. Convert delivery times to numbers; invalid entries become missing (NaN).
+    4. Remove missing, non-finite, zero, and negative delivery times.
+    5. Never delete genuine slow deliveries and never fill missing values with averages.
+    """
+    df = raw_df.copy()
+    df.columns = [str(col).strip() for col in df.columns]
+
+    if TARGET_COLUMN not in df.columns:
+        raise ValueError(
+            f"Required column '{TARGET_COLUMN}' was not found. "
+            f"Available columns: {', '.join(df.columns)}"
+        )
+
+    raw_rows = int(len(df))
+    raw_values = df[TARGET_COLUMN]
+
+    # Identify blank / missing entries before numeric conversion
+    raw_text = raw_values.astype(str).str.strip()
+    missing_mask = raw_values.isna() | (raw_text == "") | (raw_text.str.lower() == "nan")
+
+    # Convert to numeric minutes (invalid text becomes NaN)
+    numeric_times = _parse_delivery_times(raw_values)
+    non_numeric_or_non_finite_mask = (~missing_mask) & (~np.isfinite(numeric_times))
+
+    # Identify zero or negative delivery times
+    zero_or_negative_mask = (~missing_mask) & (~non_numeric_or_non_finite_mask) & (numeric_times <= 0.0)
+
+    # Keep only strictly positive, finite delivery times (genuine slow deliveries stay)
+    valid_mask = (~missing_mask) & (~non_numeric_or_non_finite_mask) & (numeric_times > 0.0)
+
+    cleaned_data = {"delivery_time_min": numeric_times[valid_mask].astype(float).to_numpy()}
+    if DATE_COLUMN in df.columns:
+        cleaned_data["order_date"] = _parse_order_dates(df.loc[valid_mask, DATE_COLUMN]).to_numpy()
+
+    cleaned_df = pd.DataFrame(cleaned_data).reset_index(drop=True)
+
+    valid_rows = int(len(cleaned_df))
     audit = {
-        "raw_rows": raw_rows, "valid_rows": int(len(cleaned)), "dropped_rows": int(raw_rows - len(cleaned)),
-        "blank_rows": int(blank_mask.sum()), "invalid_timestamp_rows": int(bad_ts_mask.sum()),
-        "non_numeric_rows": int(non_num_mask.sum()), "negative_delay_rows": int(neg_mask.sum()),
-        "low_row_warning": bool(0 < len(cleaned) < 50),
+        "raw_rows": raw_rows,
+        "valid_rows": valid_rows,
+        "removed_rows": int(raw_rows - valid_rows),
+        "missing_rows": int(missing_mask.sum()),
+        "invalid_numeric_rows": int(non_numeric_or_non_finite_mask.sum()),
+        "zero_or_negative_rows": int(zero_or_negative_mask.sum()),
+        "original_columns": int(len(df.columns)),
     }
-    return cleaned, audit
+    return cleaned_df, audit
 
 
-def make_windows(events_df: pd.DataFrame, window_size: str, min_req: int, sla_threshold_ms: float, sla_target_pct: float):
-    """Build all_windows (W, preserving 0-request windows) and reg_windows (m, count >= min_req)."""
-    freq = WINDOW_FREQ.get(window_size, "1h")
-    floored = events_df["timestamp"].dt.floor(freq)
-    full_idx = pd.date_range(floored.min(), floored.max(), freq=freq)
-    if len(full_idx) > 50000:
-        full_idx = events_df.groupby(floored)["delay_ms"].count().index
+def split_train_validation(
+    cleaned_df: pd.DataFrame,
+    train_ratio: float = 0.70,
+    seed: int = RANDOM_SEED,
+) -> dict:
+    """
+    Split cleaned delivery times into 70% training and 30% validation sets.
 
-    grp = events_df.groupby(floored)["delay_ms"]
-    counts = grp.count().reindex(full_idx, fill_value=0).astype(int)
-    means = grp.mean().reindex(full_index := full_idx)
-    target_delays = grp.quantile(sla_target_pct / 100.0).reindex(full_index)
-    breaches = (events_df["delay_ms"] > sla_threshold_ms).groupby(floored).sum().reindex(full_index, fill_value=0).astype(int)
+    Uses a chronological split by Order_Date when that column is reliably
+    parseable (>= 95% valid dates) and contains at least 3 distinct dates.
+    Otherwise uses a reproducible random split with seed=42.
+    """
+    n_total = int(len(cleaned_df))
+    if n_total < 3:
+        raise ValueError(
+            f"At least 3 valid delivery records are needed to split into training "
+            f"and validation sets, but only {n_total} valid record(s) remained."
+        )
 
-    c_arr, b_arr = counts.to_numpy(), breaches.to_numpy()
-    comp_pct = np.where(c_arr > 0, ((c_arr - b_arr) / np.maximum(c_arr, 1)) * 100.0, 100.0)
-    all_windows = pd.DataFrame({
-        "window_start": full_index, "request_count": c_arr, "mean_delay_ms": means.to_numpy(dtype=float),
-        "target_pct_delay_ms": target_delays.to_numpy(dtype=float), "breach_count": b_arr,
-        "compliance_pct": comp_pct, "sla_passed": np.where(c_arr > 0, comp_pct >= sla_target_pct - 1e-9, True),
-    })
-    reg_windows = all_windows[(all_windows["request_count"] >= int(min_req)) & all_windows["target_pct_delay_ms"].notna()].reset_index(drop=True)
-    return all_windows, reg_windows
+    train_size = int(round(n_total * train_ratio))
+    # Ensure at least 2 training rows (for sample std dev) and 1 validation row
+    train_size = max(2, min(n_total - 1, train_size))
+
+    use_chronological = False
+    if "order_date" in cleaned_df.columns:
+        dates = pd.to_datetime(cleaned_df["order_date"], errors="coerce")
+        parse_rate = float(dates.notna().mean())
+        distinct_dates = int(dates.nunique(dropna=True))
+        if parse_rate >= 0.95 and distinct_dates >= 3:
+            use_chronological = True
+
+    if use_chronological:
+        ordered = cleaned_df.sort_values(by="order_date", kind="mergesort", na_position="last")
+        train_df = ordered.iloc[:train_size]
+        val_df = ordered.iloc[train_size:]
+
+        train_dates = pd.to_datetime(train_df["order_date"], errors="coerce").dropna()
+        val_dates = pd.to_datetime(val_df["order_date"], errors="coerce").dropna()
+        date_range_note = ""
+        if not train_dates.empty and not val_dates.empty:
+            date_range_note = (
+                f" (training: {train_dates.min().strftime('%Y-%m-%d')} to "
+                f"{train_dates.max().strftime('%Y-%m-%d')}; "
+                f"validation: {val_dates.min().strftime('%Y-%m-%d')} to "
+                f"{val_dates.max().strftime('%Y-%m-%d')})"
+            )
+
+        split_method = f"Chronological 70% / 30% split using Order_Date{date_range_note}"
+        is_chronological = True
+    else:
+        rng = np.random.default_rng(seed)
+        indices = rng.permutation(n_total)
+        train_idx = indices[:train_size]
+        val_idx = indices[train_size:]
+
+        train_df = cleaned_df.iloc[train_idx]
+        val_df = cleaned_df.iloc[val_idx]
+        split_method = f"Reproducible random 70% / 30% split (seed = {seed})"
+        is_chronological = False
+
+    return {
+        "training_times": train_df["delivery_time_min"].to_numpy(dtype=float),
+        "validation_times": val_df["delivery_time_min"].to_numpy(dtype=float),
+        "train_count": int(len(train_df)),
+        "validation_count": int(len(val_df)),
+        "split_method": split_method,
+        "is_chronological": is_chronological,
+    }

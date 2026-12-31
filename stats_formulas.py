@@ -1,137 +1,124 @@
-"""stats_formulas.py — Explicit MA301 textbook formulas using basic NumPy sums/means (t.ppf & poisson.pmf only)."""
+"""
+stats_formulas.py — Normal Distribution and reverse Z-score calculations.
 
+Simple, readable probability and statistics functions for the
+Food Delivery 95% Guarantee Calculator:
+- Training mean (mu) and sample standard deviation (sigma)
+- Reverse Z-score delivery promise: T = mu + z * sigma (rounded up)
+- Theoretical Normal late probability: P(X > rounded_promise)
+- Empirical validation late probability: share of actual orders > rounded_promise
+- Normal Q-Q plot coordinates for visually checking normality
+"""
+
+import math
 import numpy as np
-from scipy.stats import poisson, t
-
-RANDOM_SEED = 42
+from scipy.stats import norm, probplot
 
 
-def descriptive_and_sla_summary(delays_ms, sla_threshold_ms: float, sla_target_pct: float = 95.0) -> dict:
+def calculate_normal_parameters(training_times) -> dict:
     """
-    MA301 Topic: Descriptive Statistics & Empirical Probability Rules.
-    Formula: y_bar = (1/N)∑y_i, s = sqrt(∑(y_i - y_bar)^2/(N-1)), P(delay > T) = B/N, Compliance = 1 - B/N.
-    Inputs/Outputs: 1D delays (ms), SLA cutoff T, target % -> dict of mean, median, s, target_delay, SLA rates.
-    Guard: Returns safe zeros if N == 0 and std_dev = 0.0 if N < 2.
+    Calculate the mean (mu) and sample standard deviation (sigma, ddof=1)
+    from training delivery times only.
     """
-    y = np.asarray(delays_ms, dtype=float)
-    y = y[np.isfinite(y)]
-    n = int(y.size)
-    if n == 0:
-        return {"n": 0, "mean": 0.0, "median": 0.0, "std_dev": 0.0, "target_delay": 0.0,
-                "breach_count": 0, "p_breach": 0.0, "compliance_pct": 0.0}
+    values = np.asarray(training_times, dtype=float)
+    values = values[np.isfinite(values)]
+    n = int(values.size)
 
-    mean = float(np.sum(y) / n)
-    median = float(np.median(y))
-    std_dev = float(np.sqrt(np.sum((y - mean) ** 2) / (n - 1))) if n >= 2 else 0.0
-    target_delay = float(np.percentile(y, sla_target_pct))
-    breach_count = int(np.sum(y > sla_threshold_ms))
-    p_breach = float(breach_count / n)
-    return {"n": n, "mean": mean, "median": median, "std_dev": std_dev, "target_delay": target_delay,
-            "breach_count": breach_count, "p_breach": p_breach, "compliance_pct": float((1.0 - p_breach) * 100.0)}
-
-
-def poisson_check(window_counts) -> dict:
-    """
-    MA301 Topic: Discrete Distributions — Poisson Arrival Rate & Expected Frequencies.
-    Formula: lambda_hat = (1/W)∑x_j, s_x^2 = ∑(x_j - x_bar)^2/(W-1), E_x = W * poisson.pmf(x, lambda_hat).
-    Inputs/Outputs: 1D counts across ALL W windows (incl. zeros) -> rate, variance, ratio, observed/expected bins.
-    Guard: Guards W == 0, W < 2, and lambda_hat == 0; bins integers cleanly when lambda_hat > 20.
-    """
-    x = np.asarray(window_counts, dtype=float)
-    x = np.rint(x[np.isfinite(x)]).astype(int)
-    w = int(x.size)
-    if w == 0:
-        return {"w": 0, "zero_windows": 0, "lambda_hat": 0.0, "variance": 0.0, "vmr_ratio": 0.0,
-                "is_binned": False, "labels": [], "observed": [], "expected": []}
-
-    lam = float(np.sum(x) / w)
-    var = float(np.sum((x - lam) ** 2) / (w - 1)) if w >= 2 else 0.0
-    ratio = float(var / lam) if lam > 0.0 else 0.0
-    upper_k = max(int(np.max(x)), int(np.ceil(lam + 4.0 * np.sqrt(max(lam, 1.0)))), 1)
-
-    if lam <= 20.0:
-        ks = np.arange(0, upper_k + 1)
-        labels = [str(int(k)) for k in ks]
-        observed = [int(np.sum(x == k)) for k in ks]
-        expected = (w * poisson.pmf(ks, lam)).tolist()
-        is_binned = False
-    else:
-        min_k = max(0, min(int(np.min(x)), int(np.floor(lam - 4.0 * np.sqrt(lam)))))
-        step = max(2, int(np.ceil((upper_k - min_k + 1) / 18)))
-        labels, observed, expected = [], [], []
-        for start in range(min_k, upper_k + 1, step):
-            ks = np.arange(start, start + step)
-            labels.append(f"{start}–{start + step - 1}")
-            observed.append(int(np.sum((x >= start) & (x < start + step))))
-            expected.append(float(w * np.sum(poisson.pmf(ks, lam))))
-        is_binned = True
-
-    return {"w": w, "zero_windows": int(np.sum(x == 0)), "lambda_hat": lam, "variance": var,
-            "vmr_ratio": ratio, "is_binned": is_binned, "labels": labels, "observed": observed, "expected": expected}
-
-
-def t_confidence_interval(delays_ms, confidence_level: float = 0.95) -> dict:
-    """
-    MA301 Topic: Interval Estimation — Student's t Confidence Interval (unknown population sigma).
-    Formula: y_bar ± t_{alpha/2, N-1} * (s / sqrt(N)), alpha = 1 - C.
-    Inputs/Outputs: 1D delays (ms), confidence level C -> mean, s, se, t_crit, margin_of_error, low, high.
-    Guard: Guards N < 2 without division by zero.
-    """
-    y = np.asarray(delays_ms, dtype=float)
-    y = y[np.isfinite(y)]
-    n = int(y.size)
     if n < 2:
-        val = float(y[0]) if n == 1 else 0.0
-        return {"n": n, "mean": val, "s": 0.0, "se": 0.0, "t_crit": 0.0, "margin_of_error": 0.0, "low": val, "high": val}
+        raise ValueError("At least 2 training delivery records are needed to compute mean and standard deviation.")
 
-    mean = float(np.sum(y) / n)
-    s = float(np.sqrt(np.sum((y - mean) ** 2) / (n - 1)))
-    se = float(s / np.sqrt(n))
-    t_crit = float(t.ppf(1.0 - (1.0 - confidence_level) / 2.0, df=n - 1))
-    moe = float(t_crit * se)
-    return {"n": n, "mean": mean, "s": s, "se": se, "t_crit": t_crit, "margin_of_error": moe,
-            "low": float(mean - moe), "high": float(mean + moe)}
+    mu = float(np.mean(values))
+    sigma = float(np.std(values, ddof=1))
+
+    if sigma <= 0.0:
+        raise ValueError("Training delivery times have zero variation (standard deviation is 0).")
+
+    return {
+        "n": n,
+        "mu": mu,
+        "sigma": sigma,
+        "min": float(np.min(values)),
+        "max": float(np.max(values)),
+        "median": float(np.median(values)),
+    }
 
 
-def simple_linear_regression(x_counts, y_delays, sla_threshold_ms: float) -> dict:
+def calculate_delivery_promise(mu: float, sigma: float, target_probability: float) -> dict:
     """
-    MA301 Topic: Simple Linear Regression (OLS), Correlation r & In-Range SLA Crossing.
-    Formula: b1 = S_xy/S_xx, b0 = y_bar - b1*x_bar, SSE = ∑e_i^2, s = sqrt(SSE/(m-2)), R^2 = 1 - SSE/S_yy.
-    Inputs/Outputs: Window counts & delays across m windows -> OLS fit, residuals, trend grid & SLA crossing.
-    Guard: Requires m >= 3 and S_xx > 0; evaluates strictly inside [min(x), max(x)] (zero extrapolation).
+    Use the reverse Z-score formula to find the delivery-time promise:
+        z = norm.ppf(p)
+        T = mu + z * sigma
+    Then round T up to the next whole minute so customers see a clean promise
+    without increasing the theoretical late risk.
     """
-    x_raw, y_raw = np.asarray(x_counts, dtype=float), np.asarray(y_delays, dtype=float)
-    k = min(x_raw.size, y_raw.size)
-    mask = np.isfinite(x_raw[:k]) & np.isfinite(y_raw[:k])
-    x, y = x_raw[:k][mask], y_raw[:k][mask]
-    m = int(x.size)
-    if m <= 2 or float(np.sum((x - np.sum(x) / m) ** 2)) <= 1e-12:
-        return {"is_valid": False, "m": m, "x_min": 0.0, "x_max": 0.0, "b0": 0.0, "b1": 0.0, "r": 0.0,
-                "r_squared": 0.0, "sse": 0.0, "s": 0.0, "y_hat": np.array([]), "residuals": np.array([]),
-                "x_grid": np.array([]), "y_grid_hat": np.array([]), "trend_already_above": False,
-                "trend_cross_x": None}
+    if not (0.0 < target_probability < 1.0):
+        raise ValueError("Target probability must be strictly between 0 and 1.")
+    if sigma <= 0.0:
+        raise ValueError("Standard deviation must be positive.")
 
-    x_bar, y_bar = float(np.sum(x) / m), float(np.sum(y) / m)
-    s_xx, s_yy = float(np.sum((x - x_bar) ** 2)), float(np.sum((y - y_bar) ** 2))
-    s_xy = float(np.sum((x - x_bar) * (y - y_bar)))
-    b1 = float(s_xy / s_xx)
-    b0 = float(y_bar - b1 * x_bar)
-    y_hat = b0 + b1 * x
-    residuals = y - y_hat
-    sse = float(np.sum(residuals ** 2))
-    s = float(np.sqrt(sse / (m - 2)))
-    r_squared = float(np.clip(1.0 - (sse / s_yy), 0.0, 1.0)) if s_yy > 1e-12 else 0.0
-    r = float(np.sign(b1) * np.sqrt(r_squared))
+    z_score = float(norm.ppf(target_probability))
+    exact_promise = float(mu + z_score * sigma)
+    rounded_promise = int(math.ceil(exact_promise))
 
-    x_min, x_max = float(np.min(x)), float(np.max(x))
-    x_grid = np.linspace(x_min, x_max, 100)
-    y_grid_hat = b0 + b1 * x_grid
+    return {
+        "target_probability": float(target_probability),
+        "target_on_time_pct": float(target_probability * 100.0),
+        "target_late_rate": float(1.0 - target_probability),
+        "target_late_pct": float((1.0 - target_probability) * 100.0),
+        "z_score": z_score,
+        "exact_promise": exact_promise,
+        "rounded_promise": rounded_promise,
+    }
 
-    trend_already_above = bool(np.min(y_grid_hat) >= sla_threshold_ms)
-    cand_x = (sla_threshold_ms - b0) / b1 if b1 > 0.0 else -1.0
-    trend_cross_x = float(cand_x) if (b1 > 0.0 and not trend_already_above and x_min <= cand_x <= x_max) else None
 
-    return {"is_valid": True, "m": m, "x_min": x_min, "x_max": x_max, "b0": b0, "b1": b1, "r": r,
-            "r_squared": r_squared, "sse": sse, "s": s, "y_hat": y_hat, "residuals": residuals,
-            "x_grid": x_grid, "y_grid_hat": y_grid_hat, "trend_already_above": trend_already_above,
-            "trend_cross_x": trend_cross_x}
+def calculate_predicted_late_rate(rounded_promise: float, mu: float, sigma: float) -> float:
+    """
+    Calculate the theoretical Normal probability that a delivery arrives late
+    (strictly greater than the rounded promise):
+        P(X > rounded_promise) = norm.sf(rounded_promise, loc=mu, scale=sigma)
+    """
+    if sigma <= 0.0:
+        raise ValueError("Standard deviation must be positive.")
+    return float(norm.sf(rounded_promise, loc=mu, scale=sigma))
+
+
+def calculate_actual_late_rate(validation_times, rounded_promise: float) -> dict:
+    """
+    Calculate the empirical late rate on independent validation records.
+    A delivery is late when delivery_time > rounded_promise (<= is on time).
+    """
+    values = np.asarray(validation_times, dtype=float)
+    values = values[np.isfinite(values)]
+    total = int(values.size)
+
+    if total == 0:
+        raise ValueError("Validation set is empty; cannot compute actual late rate.")
+
+    late_mask = values > rounded_promise
+    late_count = int(np.sum(late_mask))
+    on_time_count = int(total - late_count)
+    actual_late = float(np.mean(late_mask))
+
+    return {
+        "total_validation": total,
+        "late_count": late_count,
+        "on_time_count": on_time_count,
+        "actual_late": actual_late,
+        "actual_late_pct": float(actual_late * 100.0),
+        "actual_on_time_pct": float((1.0 - actual_late) * 100.0),
+    }
+
+
+def calculate_normal_qq_data(training_times) -> dict:
+    """
+    Compute Normal Q-Q plot coordinates and reference line for training times.
+    """
+    values = np.asarray(training_times, dtype=float)
+    values = values[np.isfinite(values)]
+    (theoretical_quantiles, ordered_values), (slope, intercept, _) = probplot(values, dist="norm")
+    reference_line = slope * theoretical_quantiles + intercept
+    return {
+        "theoretical_quantiles": np.asarray(theoretical_quantiles, dtype=float),
+        "ordered_values": np.asarray(ordered_values, dtype=float),
+        "reference_line": np.asarray(reference_line, dtype=float),
+    }

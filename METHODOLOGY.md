@@ -1,178 +1,125 @@
-# Analyzing SLA performance, breach probabilities, and predicting future trends using descriptive statistics, probability rules, Poisson distribution, confidence intervals, correlation, and regression.
+# Methodology — Food Delivery 95% Guarantee Calculator
 
-This file explains how every number on the dashboard is calculated. The dashboard itself shows only
-plain-English results; the formulas, the reasons behind each choice, and the code locations are here.
-
-**Course:** MA301 — Probability & Statistics (Complex Computing Problem)
-
-**Decision question:** At what traffic volume does the app stop reliably meeting its speed goal (SLA),
-and should extra capacity be added during peak hours?
+This document explains the business problem, dataset handling, statistical formulas, validation steps, and limitations behind the **Food Delivery 95% Guarantee Calculator**.
 
 ---
 
-## 1. How the files work together
+## 1. Business Problem
 
-```text
-sample_data.csv / your CSV
-        │
-        ▼
-data_loader.py     → cleans rows, converts delays to ms, groups requests into time windows
-        │
-        ▼
-stats_formulas.py  → runs the 4 statistical methods with plain NumPy sums and means
-        │
-        ▼
-app.py             → sidebar controls, cards, charts, and plain-English verdicts
-```
+Food delivery platforms and restaurants need to quote a delivery time (for example, *"Delivered within 42 minutes"*) before a customer places an order:
 
-| File | Job |
-| --- | --- |
-| `data_loader.py` | `create_sample_csv`, `ensure_sample_csv`, `clean_events`, `make_windows` |
-| `stats_formulas.py` | The 4 formula functions listed below |
-| `app.py` | User interface only, no statistics are calculated here |
-| `.streamlit/config.toml` | Light colour theme |
-| `requirements.txt` | Libraries: streamlit, pandas, numpy, scipy, plotly |
+- If the quoted time is **too short**, too many orders arrive late and customers lose trust.
+- If the quoted time is **too long**, the service looks slow and customers may order elsewhere.
 
-`scipy.stats` is used only for two lookups: `t.ppf` (t critical value) and `poisson.pmf`
-(Poisson probability, which avoids overflow when computing x! for large x). Everything else is written
-by hand with NumPy so each step matches the textbook.
+**Goal:** Use historical delivery times to compute a delivery-time promise $T$ such that at least **90%**, **95%**, or **99%** of orders are expected to arrive on time under a **Normal Distribution**, and then check how well that promise performs on separate, unseen delivery records.
 
 ---
 
-## 2. Data preparation (`data_loader.py`)
+## 2. Dataset
 
-**Cleaning — `clean_events()`**
-- Delays are converted to milliseconds: ms × 1, seconds × 1,000, minutes × 60,000.
-- A row is removed if it is blank, has an invalid timestamp, has a non-numeric delay, or has a negative delay.
-- Missing values are **never** filled with averages. Filling would invent data and bias the results.
-- Each removal reason is counted and shown under *See raw data & removed bad rows*.
+- **Source:** Public Kaggle [Food Delivery Dataset](https://www.kaggle.com/datasets/gauravmalik26/food-delivery-dataset) (`train.csv`).
+- **Target column:** `Time_taken(min)` (actual delivery duration in minutes).
+- **Optional date column:** `Order_Date` (used only for chronological train/validation splitting when reliably parseable).
+- **Expected size:** Approximately 45,593 rows and 20 columns in the original Kaggle file. The app always verifies and displays the actual row and column counts from the loaded CSV rather than hardcoding them.
 
-**Time windows — `make_windows()`**
-- `all_windows` (W windows): every window from the first to the last timestamp, **including windows with
-  0 requests**. Dropping empty windows would make average traffic look higher and variance look smaller.
-- `reg_windows` (m windows): only windows with at least *Min requests per window* requests. A percentile
-  from 2–3 requests is too noisy to use in a regression.
-- A window "meets the SLA" when its share of fast requests is at least the target % (default 95%).
+The remaining columns (weather, rider ratings, vehicle type, traffic, etc.) are intentionally not used so the project stays focused on the core Probability & Statistics method.
 
 ---
 
-## 3. The four statistical methods (`stats_formulas.py`)
+## 3. Data Cleaning (`data_loader.py`)
 
-### 3.1 Descriptive statistics & SLA pass rate — `descriptive_and_sla_summary()`
+Before any calculation runs, `clean_delivery_data()` performs simple, transparent cleaning:
 
-| Quantity | Formula |
-| --- | --- |
-| Mean | $\bar{y} = \frac{1}{N}\sum_{i=1}^{N} y_i$ |
-| Sample standard deviation | $s = \sqrt{\frac{1}{N-1}\sum_{i=1}^{N}(y_i-\bar{y})^2}$ |
-| Target percentile (e.g. p95) | `np.percentile(y, target_pct)` |
-| Breach count | $B = \text{count}(y_i > T)$ |
-| Breach probability | $P(\text{delay} > T) = \frac{B}{N}$ |
-| Pass rate (complement rule) | $P(\text{delay} \le T) = 1 - \frac{B}{N}$ |
-
-**Shown in:** top cards 1–3, Tab 1 summary table, Tab 2 histogram.
-
-**Why p95 and not the mean?** Delay data is right-skewed: most requests are fast, a few are very slow.
-The mean hides those slow requests; the 95th percentile shows what the slowest 5% of users experience.
-
-**Guards:** N = 0 returns zeros; N < 2 gives s = 0.
+1. **Trim column headers:** Removes leading/trailing spaces from CSV column names.
+2. **Check required column:** Verifies that `Time_taken(min)` is present.
+3. **Convert to numeric:** Strips an optional leading `(min)` text label (present in the raw Kaggle CSV, e.g., `"(min) 24"`) and converts values strictly to numbers. Invalid or non-numeric entries become missing (`NaN`).
+4. **Filter invalid records:** Removes rows with missing, non-finite (`inf`/`-inf`), zero, or negative delivery times.
+5. **Preserve real variation:** Genuine slow deliveries are **never** deleted as outliers, and missing values are **never** replaced with averages (imputation would artificially reduce variation and bias the promise).
+6. **Audit trail:** Counts of original rows, removed rows by reason, and valid rows kept are reported on the dashboard.
 
 ---
 
-### 3.2 Poisson arrival check — `poisson_check()`
+## 4. Training / Validation Split (`data_loader.py`)
 
-| Quantity | Formula |
-| --- | --- |
-| Arrival rate | $\hat{\lambda} = \bar{x} = \frac{1}{W}\sum_{j=1}^{W} x_j$ |
-| Sample variance of counts | $s_x^2 = \frac{1}{W-1}\sum_{j=1}^{W}(x_j-\bar{x})^2$ |
-| Poisson probability | $P(X = x) = \frac{\lambda^x e^{-\lambda}}{x!}$ |
-| Expected number of windows | $E_x = W \cdot P(X = x)$ |
+To test whether the model works on unseen orders, cleaned records are divided into:
 
-**Shown in:** Tab 1 verdict and the "Actual traffic vs. steady random traffic" chart.
+- **70% Training set:** Used exclusively to compute the mean ($\mu$) and standard deviation ($\sigma$).
+- **30% Validation set:** Held out completely during model fitting and used only to measure the actual late delivery rate.
 
-**How to interpret:** for a steady (constant-rate) Poisson process, mean = variance = λ. If the
-variance is much larger than the mean, traffic comes in bursts (busy peaks, quiet nights), so planning
-capacity for the average alone is not enough. The dashboard calls traffic "not steady" when
-variance > 1.2 × λ.
-
-**Chart readability:** when λ ≤ 20 each count 0, 1, 2, … gets its own bar; when λ > 20 counts are grouped
-into about 18 bins and the Poisson probabilities inside each bin are summed.
-
-**Guards:** W = 0, W < 2, and λ = 0 are handled without division by zero.
+**How the split is chosen:**
+- If `Order_Date` is present, at least 95% of valid rows parse cleanly as dates, and there are at least 3 distinct dates, the data is sorted chronologically so the earlier 70% trains the model and the later 30% validates it.
+- Otherwise, a reproducible random 70% / 30% split with fixed seed `42` is used.
 
 ---
 
-### 3.3 Student's t confidence interval — `t_confidence_interval()`
+## 5. Statistical Calculations (`stats_formulas.py`)
 
-$$\bar{y} \pm t_{\alpha/2,\,N-1}\cdot\frac{s}{\sqrt{N}}, \qquad \alpha = 1 - C$$
+### 5.1 Training Mean and Sample Standard Deviation
 
-**Shown in:** Tab 2, "confident range for the true average speed".
+Using only the $n$ training delivery times $x_1, x_2, \dots, x_n$:
 
-**Why t and not z?** The true population standard deviation σ is unknown, so it is estimated by s.
-The t distribution accounts for that extra uncertainty. For large N, t ≈ z.
+$$\mu = \bar{x} = \frac{1}{n}\sum_{i=1}^{n} x_i$$
 
-**Key insight for the decision:** the confidence interval for the *mean* can sit well below the speed
-limit while the *p95* is above it. That is why mean-only monitoring misses tail problems.
+$$\sigma = s = \sqrt{\frac{1}{n-1}\sum_{i=1}^{n} (x_i - \bar{x})^2}$$
 
-**Guard:** N < 2 returns a zero-width interval.
+In Python:
+- `mu = np.mean(training_times)`
+- `sigma = np.std(training_times, ddof=1)`
 
----
+### 5.2 Reverse Z-Score Delivery Promise
 
-### 3.4 Simple linear regression — `simple_linear_regression()`
+For a chosen on-time target probability $p \in \{0.90, 0.95, 0.99\}$, we find the **one-sided upper Z-score** $z$ such that $P(Z \le z) = p$:
 
-Data: one point per window in `reg_windows`, x = requests in the window, y = window p95 delay
-(or window mean delay, chosen under Advanced settings).
+$$z = \Phi^{-1}(p) = \texttt{scipy.stats.norm.ppf(p)}$$
 
-| Quantity | Formula |
-| --- | --- |
-| Sums of squares | $S_{xx} = \sum(x_i-\bar{x})^2,\; S_{yy} = \sum(y_i-\bar{y})^2,\; S_{xy} = \sum(x_i-\bar{x})(y_i-\bar{y})$ |
-| Slope | $b_1 = \frac{S_{xy}}{S_{xx}}$ |
-| Intercept | $b_0 = \bar{y} - b_1\bar{x}$ |
-| Fitted value & residual | $\hat{y}_i = b_0 + b_1x_i,\quad e_i = y_i - \hat{y}_i$ |
-| Error sum of squares | $SSE = \sum e_i^2$ |
-| Residual standard error | $s = \sqrt{\frac{SSE}{m-2}}$ |
-| Coefficient of determination | $R^2 = 1 - \frac{SSE}{S_{yy}}$ |
-| Correlation | $r = \text{sign}(b_1)\sqrt{R^2}$ |
-
-**Shown in:** top card 4 ("Danger traffic limit"), Tab 3 verdict, model cards, scatter chart, residual chart.
-
-**Danger limit**
-- *Danger limit* = where the fitted trend line crosses the speed limit: $x = \frac{T - b_0}{b_1}$, used only if
-  $b_1 > 0$ and the point lies inside the observed traffic range $[\min(x), \max(x)]$.
-
-**No extrapolation:** the trend line is drawn only between the smallest and largest observed traffic.
-Real queues slow down non-linearly near full capacity, so a straight line must not be extended.
-
-**Residual plot:** residuals should scatter randomly around 0. A curve or a widening fan shape means the
-straight-line model is too simple at high load.
-
-**Guards:** m ≤ 2 or S_xx = 0 → "Not enough data"; negative slope → no crossing reported.
-
----
-
-## 4. Where each method appears on the dashboard
-
-| Method | Function | Dashboard location |
+| Target On-Time Rate ($p$) | Allowed Late Rate ($1 - p$) | One-Sided Reverse Z-Score ($z$) |
 | --- | --- | --- |
-| Descriptive stats & pass rate | `descriptive_and_sla_summary()` | Top cards 1–3, Tab 1 table, Tab 2 histogram |
-| Poisson arrival check | `poisson_check()` | Tab 1 verdict and Poisson chart |
-| t confidence interval | `t_confidence_interval()` | Tab 2 confidence range chart |
-| Simple linear regression | `simple_linear_regression()` | Top card 4, Tab 3 |
+| 90% | 10% | $\approx 1.2816$ |
+| 95% | 5% | $\approx 1.6449$ |
+| 99% | 1% | $\approx 2.3263$ |
+
+> **Why $1.6449$ and not $1.96$ for 95%?**
+> $1.96$ leaves 2.5% in *each* tail (two-sided 95% interval). Here we only care about deliveries arriving *late* (the upper tail). An order that arrives early is still on time, so the entire 5% late allowance sits in the upper tail, giving $z \approx 1.6449$.
+
+We then solve the Z-score equation $z = \frac{T - \mu}{\sigma}$ in reverse for the exact delivery promise $T$:
+
+$$T = \mu + z \cdot \sigma$$
+
+Finally, we **round $T$ up** to the next whole minute:
+
+$$T_{\text{promise}} = \lceil T \rceil$$
+
+Rounding upward gives customers a clean whole-minute promise and ensures the theoretical late probability does not increase above $1 - p$.
+
+### 5.3 Theoretical vs. Empirical Late Probability
+
+A delivery is defined as **late** strictly when its delivery time is **greater than** the rounded promise ($X > T_{\text{promise}}$). A delivery arriving at or before $T_{\text{promise}}$ is **on time**.
+
+- **Theoretical Normal late probability** (from the fitted Normal curve):
+
+  $$P_{\text{predicted}}(\text{Late}) = P(X > T_{\text{promise}}) = \texttt{scipy.stats.norm.sf(rounded\_promise, loc=mu, scale=sigma)}$$
+
+- **Actual (empirical) validation late probability** (from the held-out 30% validation orders):
+
+  $$P_{\text{actual}}(\text{Late}) = \frac{\text{Number of validation orders with } x_i > T_{\text{promise}}}{\text{Total validation orders}} = \texttt{np.mean(validation\_times > rounded\_promise)}$$
 
 ---
 
-## 5. Limitations
+## 6. Validating the Normal Distribution Assumption
 
-1. **Correlation is not causation.** Busy hours may also have other load (backups, batch jobs).
-2. **Straight-line model.** Real congestion curves upward near full capacity; check the residual plot.
-3. **Average trend vs. individual spikes.** The danger limit marks where the *average* trend line crosses
-   the speed limit—individual random spikes can still miss the goal at lower traffic, so keep a safety buffer.
-4. **No prediction beyond observed traffic.** The tool only describes the range seen in the data.
-5. **Simulated dataset.** `sample_data.csv` is synthetically generated (7 days, 168 hourly windows, 5,038 rows) using a fixed random seed (`RANDOM_SEED = 42`) for repeatable analysis. It models realistic server traffic with daily cycles, random bursts, and latency spikes, and is fully reproducible via `data_loader.py`.
+The calculator never assumes the Normal Distribution fits blindly. It checks suitability in three ways:
+
+1. **Histogram with Fitted Normal PDF Overlay:** Visualizes whether training delivery times form a symmetric bell shape matching the fitted Normal curve.
+2. **Normal Q-Q Plot:** Plots ordered training delivery times against theoretical Normal quantiles. Points close to a straight reference line support the Normal assumption; curves or bends at the ends (tails) indicate skewness or non-Normal tail behavior.
+3. **Predicted vs. Actual Late Rate Comparison:** Compares the Normal model's predicted late percentage against the real late percentage observed in the separate validation set:
+   - If $\text{actual late rate} \le 1 - p$, the target was met in this validation sample.
+   - If $\text{actual late rate} > 1 - p$, the app warns that the Normal model underestimated late deliveries in this sample.
 
 ---
 
-## 6. Reproducibility
+## 7. Limitations
 
-- `RANDOM_SEED = 42` is used for generating `sample_data.csv`.
-- The same CSV and settings always produce the same numbers.
-- Run: `pip install -r requirements.txt` then `streamlit run app.py`.
+1. **Non-Normality:** Real food delivery times may be skewed, bounded below by preparation time, or have heavier/lighter tails than a Normal curve.
+2. **Market Scope:** One historical dataset does not represent every city, restaurant type, or delivery fleet.
+3. **No Future Guarantee:** Passing validation on historical data does not guarantee future performance during storms, traffic spikes, holidays, or staffing shortages.
+4. **Statistical Promise vs. Operational Guarantee:** A 95% estimate still expects roughly 5 out of 100 orders to arrive late; it does not mean every single customer receives their order on time.

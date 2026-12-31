@@ -1,0 +1,3 @@
+# Place the Kaggle train.csv file in this folder as: data/train.csv
+# Dataset link: https://www.kaggle.com/datasets/gauravmalik26/food-delivery-dataset
+# Note: data/*.csv is excluded from Git in .gitignore until redistribution terms are verified.
